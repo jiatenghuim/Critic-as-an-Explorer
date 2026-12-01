@@ -11,10 +11,10 @@
 from __future__ import division
 
 import math
+import random
 
 import torch
 import typing
-import gym
 import threading
 from torch import multiprocessing as mp
 import logging
@@ -22,8 +22,6 @@ import traceback
 import os
 import numpy as np
 import copy
-import nle
-import minihack
 import pdb
 import time
 import contextlib
@@ -31,8 +29,8 @@ import termios
 import tty
 import gc
 
-from nle import nethack
 
+from src.benchmark_envs import is_benchmark, make_benchmark_env
 from src.core import prof
 from src.env_utils import FrameStack, Environment
 
@@ -82,7 +80,11 @@ Buffers = typing.Dict[str, typing.List[torch.Tensor]]
 
 
 def create_env(flags):
+    if is_benchmark(flags.env):
+        return make_benchmark_env(flags)
     if 'MiniHack' in flags.env:
+        import gym
+        import minihack
         # seed = int.from_bytes(os.urandom(4), byteorder="little")
         kwargs = {
             "observation_keys": ("glyphs", "blstats", "chars", "message"),
@@ -152,7 +154,7 @@ def create_heatmap_buffers(obs_shape):
 def create_buffers(obs_space, num_actions, flags) -> Buffers:
     T = flags.unroll_length
 
-    if type(obs_space) is gym.spaces.dict.Dict:
+    if hasattr(obs_space, "spaces"):
         size = (flags.unroll_length + 1,)
         # Get specimens to infer shapes and dtypes.
         samples = {k: torch.from_numpy(v) for k, v in obs_space.sample().items()}
@@ -187,18 +189,10 @@ def create_buffers(obs_space, num_actions, flags) -> Buffers:
             done=dict(size=(T + 1,), dtype=torch.bool),
             episode_return=dict(size=(T + 1,), dtype=torch.float32),
             episode_step=dict(size=(T + 1,), dtype=torch.int32),
-            last_action=dict(size=(T + 1,), dtype=torch.int64),
             policy_logits=dict(size=(T + 1, num_actions), dtype=torch.float32),
             baseline=dict(size=(T + 1,), dtype=torch.float32),
             action=dict(size=(T + 1,), dtype=torch.int64),
             episode_win=dict(size=(T + 1,), dtype=torch.int32),
-            carried_obj=dict(size=(T + 1,), dtype=torch.int32),
-            carried_col=dict(size=(T + 1,), dtype=torch.int32),
-            partial_obs=dict(size=(T + 1, 7, 7, 3), dtype=torch.uint8),
-            episode_state_count=dict(size=(T + 1,), dtype=torch.float32),
-            global_state_count=dict(size=(T + 1,), dtype=torch.float32),
-            partial_state_count=dict(size=(T + 1,), dtype=torch.float32),
-            encoded_state_count=dict(size=(T + 1,), dtype=torch.float32),
         )
 
     buffers: Buffers = {key: [] for key in specs}
@@ -248,16 +242,25 @@ def act(i: int,
     try:
 
         log.info('Actor %i started.', i)
+        torch.set_num_threads(1)
+        torch.manual_seed(i ^ flags.seed)
+        if is_benchmark(flags.env):
+            random.seed(i ^ flags.seed)
         timings = prof.Timings()
 
         gym_env = create_env(flags)
         seed = i ^ flags.seed
-        gym_env.seed(seed)
+        benchmark = is_benchmark(flags.env)
+        if not benchmark:
+            gym_env.seed(seed)
 
-        if flags.num_input_frames > 1:
+        if not benchmark and (flags.num_input_frames or 1) > 1:
             gym_env = FrameStack(gym_env, flags.num_input_frames)
 
-        env = Environment(gym_env, fix_seed=flags.fix_seed, env_seed=flags.env_seed)
+        env = Environment(
+            gym_env, fix_seed=flags.fix_seed, env_seed=flags.env_seed,
+            reset_seed=seed, modern_api=benchmark,
+        )
 
         env_output = env.initial()
         agent_state = model.initial_state(batch_size=1)
@@ -348,7 +351,7 @@ def act(i: int,
                     b = 0
 
                 elif flags.episodic_bonus_type in ['elliptical-icm', 'caep', 'caep_wo_u', 'cae', 'caep_root']:
-                    h = encoder_output.squeeze().detach()
+                    h = encoder_output.reshape(-1).detach()
 
                     if flags.episodic_bonus_type in ['caep', 'caep_wo_u', 'cae', 'caep_root']:
                         one_hot_action = torch.zeros(gym_env.action_space.n)
@@ -376,13 +379,14 @@ def act(i: int,
                 else:
                     raise Exception('bonus type not supported !!!')
 
-                if step == 0:
+                if step == 0 and not benchmark:
                     b = 0
 
-                if flags.episodic_bonus_type == 'caep_root':
-                    buffers['bonus_reward'][index][t + 1, ...] = math.sqrt(abs(b))
-                else:
-                    buffers['bonus_reward'][index][t + 1, ...] = b
+                if benchmark:
+                    b = math.sqrt(max(0.0, b))
+                elif flags.episodic_bonus_type == 'caep_root':
+                    b = math.sqrt(abs(b))
+                buffers['bonus_reward'][index][t + 1, ...] = b
 
 
                 step += 1

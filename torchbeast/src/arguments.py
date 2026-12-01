@@ -17,7 +17,7 @@ parser = argparse.ArgumentParser(description='PyTorch Scalable Agent')
 # General Settings
 parser.add_argument('--env', type=str, default='MiniHack-KeyRoom-S5-v0', help='Gym environment.')
 parser.add_argument('--xpid', default=None, help='Experiment ID.')
-parser.add_argument('--num_input_frames', default=1, type=int,
+parser.add_argument('--num_input_frames', default=None, type=int,
                     help='Number of input frames to the model and state embedding including the current frame.')
 parser.add_argument('--run_id', default=0, type=int, help='Run id used for running multiple instances of the same HP set.')
 parser.add_argument('--seed', default=0, type=int, help='Environment seed.')
@@ -38,15 +38,15 @@ parser.add_argument('--torch_deterministic', default=True, type=bool, help='torc
 parser.add_argument('--disable_checkpoint', action='store_true', help='Disable saving checkpoint.')
 parser.add_argument('--savedir', default='./results/', help='Root dir where experiment data will be saved.')
 parser.add_argument('--num_actors', default=8, type=int, metavar='N', help='Number of actors.')
-parser.add_argument('--total_frames', default=2e7, type=int, metavar='T', help='Total environment frames to train for.')
+parser.add_argument('--total_frames', default=20_000_000, type=int, metavar='T', help='Total environment frames to train for.')
 parser.add_argument('--batch_size', default=8, type=int, metavar='B', help='Learner batch size.')
 parser.add_argument('--unroll_length', default=80, type=int, metavar='T', help='The unroll length (time dimension).')
 parser.add_argument('--queue_timeout', default=1, type=int, metavar='S', help='Error timeout for queue.')
 parser.add_argument('--num_buffers', default=80, type=int, metavar='N', help='Number of shared-memory buffers.')
-parser.add_argument('--num_threads', default=4, type=int, metavar='N', help='Number learner threads.')
+parser.add_argument('--num_threads', default=None, type=int, metavar='N', help='Number learner threads.')
 parser.add_argument('--disable_cuda', action='store_true', help='Enabled CUDA.')
 parser.add_argument('--max_grad_norm', default=40., type=float, metavar='MGN', help='Max norm of gradients.')
-parser.add_argument('--hidden_dim', default=1024, type=int)
+parser.add_argument('--hidden_dim', default=None, type=int)
 parser.add_argument('--msg_model', default="lt_cnn", type=str, help='Architecture for reading messages')
 parser.add_argument('--use_lstm', default=1, type=int, help='Use a lstm version of policy network.')
 parser.add_argument('--use_lstm_intrinsic', action='store_true', help='Use a lstm version of intrinsic embedding network.')
@@ -73,7 +73,7 @@ parser.add_argument('--epsilon', default=1e-5, type=float, help='RMSProp epsilon
 # Exploration Settings
 parser.add_argument('--intrinsic_reward_coef', default=1.0, type=float, help='Coefficient for the intrinsic reward.')
 parser.add_argument('--encoder_momentum_update', default=1.0, type=float)
-parser.add_argument('--episodic_bonus_type', default='counts-pos', type=str)
+parser.add_argument('--episodic_bonus_type', default=None, type=str)
 parser.add_argument('--global_bonus_type', default='none', type=str)
 parser.add_argument('--bonus_combine', default='mult', type=str)
 parser.add_argument('--global_bonus_coeff', default=1.0, type=float)
@@ -89,3 +89,7 @@ parser.add_argument('--model', default='vanilla', type=str, help='Model used for
 parser.add_argument('--dropout', default=0.0, type=float)
 
 
+
+parser.add_argument("--swanlab-mode", choices=("online", "offline", "local", "disabled"))
+parser.add_argument("--swanlab-logdir", default="swanlog")
+parser.add_argument("--require-cuda", action="store_true", help="Fail if the selected CUDA device is unavailable.")

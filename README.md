@@ -179,3 +179,74 @@ url      = {https://openreview.net/forum?id=54MOD02xC2}
 The majority of this project is licensed under **CC-BY-NC**.  
 Please check individual files for specific license headers where applicable.
 
+
+## Atari and MiniGrid (CUDA)
+
+Use Python 3.11 and a CUDA-enabled PyTorch build that supports your GPU.
+The following installation uses the CUDA 13.0 build for the RTX 5060.
+
+```bash
+conda create -n cae python=3.11 pip
+conda activate cae
+python -m pip install torch==2.12.0+cu130 --index-url https://download.pytorch.org/whl/cu130
+python -m pip install -r requirements-atari-minigrid.txt
+python -c 'import torch; print(torch.__version__, torch.cuda.get_device_name(0))'
+swanlab login
+```
+
+The Atari and MiniGrid training entry point uses `--model cae` for CAE and
+`--model caep` for CAE+. The matching episodic bonus is selected automatically.
+`--require-cuda --device 0` requires GPU 0 for learner updates. Environment
+actors and their episodic covariance updates run on CPU.
+
+```bash
+python torchbeast/main.py --model cae --env MiniGrid-KeyCorridorS4R3-v0 \
+  --seed 1 --total_frames 1000000 --require-cuda --device 0
+python torchbeast/main.py --model caep --env ALE/MontezumaRevenge-v5 \
+  --seed 1 --total_frames 10000000 --require-cuda --device 0
+```
+
+Both environments use the upstream V-trace learner. The episodic elliptical
+bonus is the square root of the quadratic form on the visual critic features
+concatenated with the one-hot action, as in the paper. The inverse covariance
+is updated with Sherman–Morrison and reset at episode boundaries.
+CAE+ learns a projection using inverse dynamics. Its inverse-dynamics loss
+skips transitions whose next observation comes from an automatic reset.
+MiniGrid uses its egocentric symbolic image and direction, with the LSTM
+enabled by default. Atari uses ALE v5 with sticky actions, grayscale 84×84
+observations, four-frame action repeat and four stacked observations.
+`total_frames` counts agent decisions consumed by the learner. Atari therefore
+runs up to four emulator frames for each counted decision. The values above
+are starting budgets for these ports.
+
+Training logs to SwanLab project `cae` in workspace `wuzhe49` by default.
+Runs are grouped by environment and labeled by model. Compare
+`mean_episode_return` using the raw environment reward and MiniGrid
+`success_rate` across seeds. Both metrics are emitted when a batch contains
+completed episodes. Losses, intrinsic reward, episode count and episode
+length are also logged. For a run without cloud access, use
+`--swanlab-mode offline` and upload its run directory later with
+`swanlab sync <run-directory>`.
+
+To run the complete matrix sequentially on one GPU from the repository root:
+
+```bash
+set -e
+envs=(
+  MiniGrid-KeyCorridorS4R3-v0 MiniGrid-MultiRoom-N6-v0
+  MiniGrid-LavaCrossingS9N1-v0 MiniGrid-LavaCrossingS9N2-v0
+  MiniGrid-MemoryS13Random-v0
+  ALE/MontezumaRevenge-v5 ALE/Gravitar-v5 ALE/Venture-v5
+  ALE/PrivateEye-v5 ALE/Frostbite-v5
+)
+for env in "${envs[@]}"; do
+  steps=1000000
+  [[ "$env" == ALE/* ]] && steps=10000000
+  for model in cae caep; do
+    for seed in 1 2 3; do
+      python torchbeast/main.py --env "$env" --model "$model" --seed "$seed" \
+        --total_frames "$steps" --require-cuda --device 0
+    done
+  done
+done
+```

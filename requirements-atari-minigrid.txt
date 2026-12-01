@@ -1,0 +1,7 @@
+gymnasium>=1.1,<2
+minigrid>=3,<4
+ale-py>=0.10,<1
+opencv-python-headless>=4.8,<5
+tensorboard>=2.17,<3
+swanlab>=0.10.6,<1
+GitPython>=3.1,<4

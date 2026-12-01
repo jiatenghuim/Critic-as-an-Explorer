@@ -8,17 +8,15 @@
 # Additional modifications are released under CC BY-NC 4.0
 
 
-import tensorflow as tf
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
-def get_maxframes(uid, logger=None):
-    files = tf.io.gfile.glob(f'{uid}/*.tfevents.*/')
-    max_step = 0
-    for file in files:
-        try:
-            for e in tf.compat.v1.train.summary_iterator(file):
-                if e.step > max_step:
-                    max_step = e.step
-        except Exception as ex:
-            if logger is not None:
-                logger.info(f"ERROR: {ex}")
-    return max_step
+
+def get_maxframes(path, logger=None):
+    try:
+        events = EventAccumulator(path, size_guidance={"scalars": 1}).Reload()
+        return max((events.Scalars(tag)[-1].step for tag in events.Tags()["scalars"]),
+                   default=0)
+    except (OSError, ValueError) as error:
+        if logger is not None:
+            logger.info("Could not read TensorBoard steps: %s", error)
+        return 0

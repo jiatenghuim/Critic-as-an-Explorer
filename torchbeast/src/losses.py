@@ -39,12 +39,14 @@ def compute_forward_dynamics_loss(pred_next_emb, next_emb):
     return torch.sum(torch.mean(forward_dynamics_loss, dim=1))
 
 
-def compute_inverse_dynamics_loss(pred_actions, true_actions):
+def compute_inverse_dynamics_loss(pred_actions, true_actions, transition_mask=None):
     inverse_dynamics_loss = F.nll_loss(
         F.log_softmax(torch.flatten(pred_actions, 0, 1), dim=-1), 
         target=torch.flatten(true_actions, 0, 1), 
         reduction='none')
     inverse_dynamics_loss = inverse_dynamics_loss.view_as(true_actions)
+    if transition_mask is not None:
+        inverse_dynamics_loss = inverse_dynamics_loss * transition_mask
     return torch.sum(torch.mean(inverse_dynamics_loss, dim=1))
 
 def compute_rnd_loss(pred_next_emb, next_emb):

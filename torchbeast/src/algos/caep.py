@@ -31,7 +31,10 @@ import src.models as models
 import src.losses as losses
 from torch.utils.tensorboard import SummaryWriter
 
-from src.env_utils import FrameStack, Environment
+from src.benchmark_envs import is_benchmark
+from src.benchmark_models import VisualEmbedding, VisualPolicy
+from src.env_utils import FrameStack
+from src.swan_logging import log_metrics, start_swanlab
 from src.utils import get_batch, log, create_env, create_buffers, act, create_heatmap_buffers
 from src.algos.utils import get_maxframes
 
@@ -64,7 +67,10 @@ def learn(actor_model,
         icm_state_emb = learner_outputs['emb'][:-1]
         icm_next_state_emb = learner_outputs['emb'][1:]
         prediction_actions = inverse_dynamics_model(icm_state_emb, icm_next_state_emb)
-        inverse_dynamics_loss = losses.compute_inverse_dynamics_loss(prediction_actions, batch['action'][1:])
+        transition_mask = ~batch["done"][1:] if is_benchmark(flags.env) else None
+        inverse_dynamics_loss = losses.compute_inverse_dynamics_loss(
+            prediction_actions, batch['action'][1:], transition_mask
+        )
 
         bootstrap_value = learner_outputs['baseline'][-1]
 
@@ -152,22 +158,30 @@ def learn(actor_model,
 
         actor_model.load_state_dict(model.state_dict())
 
-        for param_1, param_2 in zip(model.parameters(), elliptical_encoder.parameters()):
-            if param_1.size() != param_2.size():
-                break
-            param_2.data.copy_(param_1.data)
-            param_2.requires_grad = False
+        if isinstance(elliptical_encoder, VisualEmbedding):
+            elliptical_encoder.copy_critic(model)
+        else:
+            for param_1, param_2 in zip(model.parameters(), elliptical_encoder.parameters()):
+                if param_1.size() != param_2.size():
+                    break
+                param_2.data.copy_(param_1.data)
+                param_2.requires_grad = False
 
         elliptical_encoder.weighted_emb.weight.data.copy_(inverse_dynamics_model.weighted_emb.weight.data)
         elliptical_encoder.weighted_emb.requires_grad = False
 
         actor_elliptical_encoder.load_state_dict(elliptical_encoder.state_dict())
+        done = batch["done"]
+        stats["episodes_in_batch"] = int(done.sum().item())
+        stats["mean_episode_length"] = batch["episode_step"][done].float().mean().item()
+        if flags.env.startswith("MiniGrid-"):
+            stats["success_rate"] = batch["episode_win"][done].float().mean().item()
         return stats, None
 
 
 def train(flags):
     xpid = ''
-    xpid += f'env_{flags.env}'
+    xpid += f"env_{flags.env.replace('/', '-')}"
     xpid += f'-eb_{flags.episodic_bonus_type}'
     xpid += f'-lr_{flags.learning_rate}'
     xpid += f'-plr_{flags.predictor_learning_rate}'
@@ -180,7 +194,7 @@ def train(flags):
     xpid += f'-dim_{flags.weighted_emb_size}'
     xpid += f'-comment_{flags.comment}'
 
-    flags.xpid = xpid
+    flags.xpid = flags.xpid or xpid
         
     plogger = file_writer.FileWriter(
         xpid=flags.xpid,
@@ -198,7 +212,7 @@ def train(flags):
     B = flags.batch_size
 
     if not flags.disable_cuda and torch.cuda.is_available():
-        log.info('using CUDA ...')
+        log.info('Learner uses CUDA device %s', flags.device)
         flags.device = torch.device(f'cuda:{flags.device}')
     else:
         log.info('not using CUDA ...')
@@ -210,11 +224,30 @@ def train(flags):
     torch.manual_seed(flags.seed)
     torch.backends.cudnn.deterministic = flags.torch_deterministic
 
+    torch.set_num_threads(1)
+
     env = create_env(flags)
-    if flags.num_input_frames > 1:
+    benchmark = is_benchmark(flags.env)
+    if not benchmark and flags.num_input_frames > 1:
         env = FrameStack(env, flags.num_input_frames)  
         
-    if 'MiniHack' in flags.env:
+    if benchmark:
+        model = VisualPolicy(env.observation_space.shape, env.action_space.n,
+                             flags.use_lstm, flags.hidden_dim)
+        elliptical_encoder = VisualEmbedding(
+            env.observation_space.shape, flags.hidden_dim, flags.weighted_emb_size
+        )
+        elliptical_encoder.copy_critic(model)
+        inverse_dynamics_model = MiniHackInverseDynamicsAttentionNet(
+            env.action_space.n, emb_size=flags.hidden_dim,
+            weighted_emb_size=flags.weighted_emb_size,
+            projection_bias=False,
+        ).to(flags.device)
+        with torch.no_grad():
+            elliptical_encoder.weighted_emb.weight.copy_(
+                inverse_dynamics_model.weighted_emb.weight
+            )
+    elif 'MiniHack' in flags.env:
         model = models.NetHackPolicyNet(env.observation_space, env.action_space.n, flags.use_lstm)
         model_parameter = sum(p.numel() for p in model.parameters())
 
@@ -234,7 +267,7 @@ def train(flags):
         print('----------- idn_parameter:', idn_parameter)
 
     else:
-        raise Exception('only MiniHack is supported !!!')
+        raise ValueError(f"Unsupported environment {flags.env}")
 
 
     buffers = create_buffers(env.observation_space, model.num_actions, flags)
@@ -257,32 +290,35 @@ def train(flags):
     episode_state_count_dict = dict()
     global_state_count_dict = dict()
     
-    for i in range(flags.num_actors):
-        actor = ctx.Process(
-            target=act,
-            args=(i, free_queue, full_queue, model, elliptical_encoder, buffers, 
-                  episode_state_count_dict, global_state_count_dict, initial_agent_state_buffers, flags))
-        actor.start()
-        actor_processes.append(actor)
 
 
-    learner_model = models.NetHackPolicyNet(
-        env.observation_space,
-        env.action_space.n,
-        flags.use_lstm,
-        hidden_dim=flags.hidden_dim,
-        weighted_emb_size=flags.weighted_emb_size
-    ).to(flags.device)
 
-    elliptical_learner_encoder = NetHackStateEmbeddingNet(
-        env.observation_space,
-        False,
-        hidden_dim=flags.hidden_dim,
-        weighted_emb_size=flags.weighted_emb_size,
-        p_dropout=flags.dropout
-    ).to(flags.device)
+    if benchmark:
+        learner_model = VisualPolicy(env.observation_space.shape, env.action_space.n,
+                                     flags.use_lstm, flags.hidden_dim).to(flags.device)
+        learner_model.load_state_dict(model.state_dict())
+        elliptical_learner_encoder = VisualEmbedding(
+            env.observation_space.shape, flags.hidden_dim, flags.weighted_emb_size
+        ).to(flags.device)
+    else:
+        learner_model = models.NetHackPolicyNet(
+            env.observation_space,
+            env.action_space.n,
+            flags.use_lstm,
+            hidden_dim=flags.hidden_dim,
+            weighted_emb_size=flags.weighted_emb_size
+        ).to(flags.device)
+
+        elliptical_learner_encoder = NetHackStateEmbeddingNet(
+            env.observation_space,
+            False,
+            hidden_dim=flags.hidden_dim,
+            weighted_emb_size=flags.weighted_emb_size,
+            p_dropout=flags.dropout
+        ).to(flags.device)
 
     elliptical_learner_encoder.load_state_dict(elliptical_encoder.state_dict())
+    env.close()
 
 
     optimizer = torch.optim.RMSprop(
@@ -319,6 +355,9 @@ def train(flags):
     ]
 
         
+    stat_keys.extend(['episodes_in_batch', 'mean_episode_length'])
+    if flags.env.startswith('MiniGrid-'):
+        stat_keys.append('success_rate')
     logger.info('# step\t%s', '\t'.join(stat_keys))
 
     frames, stats = 0, {}
@@ -327,9 +366,10 @@ def train(flags):
     if os.path.exists(checkpoint_path):
         print(f'[loading checkpoint: {checkpoint_path}]')
         max_frames = get_maxframes(flags.tensorboard_dir + f"/{flags.xpid}", logger)
-        checkpoint = torch.load(checkpoint_path)
+        checkpoint = torch.load(checkpoint_path, map_location=flags.device)
         frames = checkpoint['frames']
-        frames = min(frames, max_frames)
+        if not benchmark and max_frames:
+            frames = min(frames, max_frames)
 
         model.load_state_dict(checkpoint['model_state_dict'])
         learner_model.load_state_dict(checkpoint['model_state_dict'])
@@ -341,7 +381,9 @@ def train(flags):
         elliptical_encoder_optimizer.load_state_dict(checkpoint['elliptical_encoder_optimizer_state_dict'])
         inverse_dynamics_optimizer.load_state_dict(checkpoint['inverse_dynamics_optimizer_state_dict'])
 
-    def batch_and_learn(i, lock=threading.Lock()):
+    learner_lock = threading.Lock()
+
+    def batch_and_learn(i):
         """ thread target for the learning process """
         nonlocal frames, stats, step
         timings = prof.Timings()
@@ -355,28 +397,32 @@ def train(flags):
                 initial_agent_state_buffers,
                 flags,
                 timings)
-            stats, decoder_logits = learn(
-                model,
-                learner_model,
-                inverse_dynamics_model,
-                elliptical_encoder,
-                elliptical_learner_encoder,
-                batch,
-                agent_state,
-                optimizer,
-                elliptical_encoder_optimizer,
-                inverse_dynamics_optimizer,
-                scheduler,
-                flags,
-                frames=frames)
+            with learner_lock:
+                if frames >= flags.total_frames:
+                    break
+                batch_stats, _ = learn(
+                    model,
+                    learner_model,
+                    inverse_dynamics_model,
+                    elliptical_encoder,
+                    elliptical_learner_encoder,
+                    batch,
+                    agent_state,
+                    optimizer,
+                    elliptical_encoder_optimizer,
+                    inverse_dynamics_optimizer,
+                    scheduler,
+                    flags,
+                    frames=frames)
 
-            timings.time('learn')
+                timings.time('learn')
 
-            with lock:
+                stats = batch_stats
+                frames += T * B
                 to_log = dict(frames=frames)
                 to_log.update({k: stats[k] for k in stat_keys})
                 plogger.log(to_log)
-                frames += T * B
+                log_metrics(swan_run, {k: stats[k] for k in stat_keys}, frames)
                 step += 1
                 for k in stat_keys:
                     writer.add_scalar(f"{flags.env}/{k}", stats[k], frames)
@@ -384,42 +430,77 @@ def train(flags):
         if i == 0:
             log.info('Batch and learn: %s', timings.summary())
 
+    for i in range(flags.num_actors):
+        actor = ctx.Process(
+            target=act,
+            args=(i, free_queue, full_queue, model, elliptical_encoder, buffers,
+                  episode_state_count_dict, global_state_count_dict, initial_agent_state_buffers, flags))
+        actor.start()
+        actor_processes.append(actor)
+
+    try:
+        swan_run = start_swanlab(flags)
+    except Exception:
+        for _ in actor_processes:
+            free_queue.put(None)
+        for actor in actor_processes:
+            actor.join()
+        raise
+
     for m in range(flags.num_buffers):
         free_queue.put(m)
 
     threads = []    
+    learner_errors = []
+
+    def run_learner(i):
+        try:
+            batch_and_learn(i)
+        except Exception as error:
+            learner_errors.append(error)
+
     for i in range(flags.num_threads):
         thread = threading.Thread(
-            target=batch_and_learn, name='batch-and-learn-%d' % i, args=(i,))
+            target=run_learner, name='batch-and-learn-%d' % i, args=(i,), daemon=True)
         thread.start()
         threads.append(thread)
 
-    def checkpoint(frames):
-        checkpoint_path = os.path.expandvars(os.path.expanduser(
-            '%s/%s/%s' % (flags.savedir, flags.xpid,'model.tar')))
-        log.info('Saving checkpoint to %s', checkpoint_path)
-        torch.save({
-            'frames': frames,
-            'model_state_dict': model.state_dict(),
-            'elliptical_encoder_state_dict': elliptical_encoder.state_dict(),
-            'inverse_dynamics_model_state_dict': inverse_dynamics_model.state_dict(),
-            'optimizer_state_dict': optimizer.state_dict(),
-            'scheduler_state_dict': scheduler.state_dict(),
-            'elliptical_encoder_optimizer_state_dict': elliptical_encoder_optimizer.state_dict(),
-            'inverse_dynamics_optimizer_state_dict': inverse_dynamics_optimizer.state_dict(),
-            'flags': vars(flags),
-        }, checkpoint_path)
+    def checkpoint():
+        if flags.disable_checkpoint:
+            return
+        with learner_lock:
+            checkpoint_path = os.path.expandvars(os.path.expanduser(
+                '%s/%s/%s' % (flags.savedir, flags.xpid,'model.tar')))
+            log.info('Saving checkpoint to %s', checkpoint_path)
+            temporary_path = checkpoint_path + ".tmp"
+            torch.save({
+                'frames': frames,
+                'model_state_dict': model.state_dict(),
+                'elliptical_encoder_state_dict': elliptical_encoder.state_dict(),
+                'inverse_dynamics_model_state_dict': inverse_dynamics_model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'scheduler_state_dict': scheduler.state_dict(),
+                'elliptical_encoder_optimizer_state_dict': elliptical_encoder_optimizer.state_dict(),
+                'inverse_dynamics_optimizer_state_dict': inverse_dynamics_optimizer.state_dict(),
+                'flags': vars(flags),
+            }, temporary_path)
+            os.replace(temporary_path, checkpoint_path)
 
     timer = timeit.default_timer
+    successful = False
     try:
         last_checkpoint_time = timer()
         while frames < flags.total_frames:
             start_frames = frames
             start_time = timer()
-            time.sleep(5)
+            time.sleep(1)
+            if learner_errors:
+                raise RuntimeError("Learner failed") from learner_errors[0]
+            if any(actor.exitcode is not None for actor in actor_processes):
+                raise RuntimeError("An actor exited before training finished")
 
             if timer() - last_checkpoint_time > flags.save_interval * 60:
-                checkpoint(frames)
+                checkpoint()
                 last_checkpoint_time = timer()
 
             fps = (frames - start_frames) / (timer() - start_time)
@@ -441,17 +522,22 @@ def train(flags):
                 )
 
 
-    except KeyboardInterrupt:
-        return  
-    else:
         for thread in threads:
             thread.join()
+        if learner_errors:
+            raise RuntimeError("Learner failed") from learner_errors[0]
         log.info('Learning finished after %d frames.', frames)
+        checkpoint()
+        successful = True
     finally:
-        for _ in range(flags.num_actors):
+        for _ in actor_processes:
             free_queue.put(None)
         for actor in actor_processes:
-            actor.join(timeout=1)
-
-    checkpoint(frames)
-    plogger.close()
+            actor.join(timeout=2)
+            if actor.is_alive():
+                actor.terminate()
+                actor.join()
+        writer.close()
+        plogger.close(successful=successful)
+        if swan_run is not None:
+            swan_run.finish()

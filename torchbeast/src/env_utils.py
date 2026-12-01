@@ -8,16 +8,14 @@
 # Additional modifications are released under CC BY-NC 4.0
 
 
-import gym 
 import torch 
 from collections import deque, defaultdict
-from gym import spaces
 import numpy as np
 import random
 import pdb
 
 
-def _format_observation_vizdoom(obs):
+def _format_frame(obs):
     obs = torch.tensor(obs)
     obs = obs.view((1, 1) + obs.shape)
     return obs
@@ -38,13 +36,15 @@ def _format_observations_nethack(observation, keys=("glyphs", "blstats", "messag
 
 
 class Environment:
-    def __init__(self, gym_env, fix_seed=False, env_seed=1):
+    def __init__(self, gym_env, fix_seed=False, env_seed=1, reset_seed=None, modern_api=False):
         self.gym_env = gym_env
         self.episode_return = None
         self.episode_step = None
         self.episode_win = None
         self.fix_seed = fix_seed
         self.env_seed = env_seed
+        self.reset_seed = reset_seed
+        self.modern_api = modern_api
 
     def get_partial_obs(self):
         return self.gym_env.env.env.gen_obs()['image']
@@ -55,10 +55,7 @@ class Environment:
         self.episode_step = torch.zeros(1, 1, dtype=torch.int32)
         self.episode_win = torch.zeros(1, 1, dtype=torch.int32)
         initial_done = torch.ones(1, 1, dtype=torch.uint8)
-        if self.fix_seed:
-            seed = random.choice(self.env_seed)
-            self.gym_env.seed(seed)
-        obs = self.gym_env.reset()
+        obs = self._reset()
         if type(obs) is dict:
             initial_frame = _format_observations_nethack(obs)
             partial_obs = None
@@ -71,7 +68,7 @@ class Environment:
             )
             return initial_frame
         else:
-            initial_frame = _format_observation_vizdoom(self.gym_env.reset())
+            initial_frame = _format_frame(obs)
 
             return dict(
                 frame=initial_frame,
@@ -79,13 +76,32 @@ class Environment:
                 done=initial_done.bool(),
                 episode_return=self.episode_return,
                 episode_step=self.episode_step,
+                episode_win=self.episode_win,
             )
-        
+
+    def _reset(self):
+        seed = self.reset_seed
+        if self.fix_seed:
+            seed = (self.env_seed if isinstance(self.env_seed, int)
+                    else random.choice(self.env_seed))
+        if self.modern_api:
+            obs, _ = self.gym_env.reset(seed=seed)
+            self.reset_seed = None
+            return obs
+        if self.fix_seed:
+            self.gym_env.seed(seed)
+        return self.gym_env.reset()
+
     def step(self, action):
         if not isinstance(action, int):
             action = action.item()
             
-        frame, reward, done, _ = self.gym_env.step(action)
+        result = self.gym_env.step(action)
+        if self.modern_api:
+            frame, reward, terminated, truncated, _ = result
+            done = terminated or truncated
+        else:
+            frame, reward, done, _ = result
 
         self.episode_step += 1
         episode_step = self.episode_step
@@ -100,10 +116,7 @@ class Environment:
         episode_win = self.episode_win 
         
         if done:
-            if self.fix_seed:
-                seed = random.choice(self.env_seed)
-                self.gym_env.seed(seed)
-            frame = self.gym_env.reset()
+            frame = self._reset()
             self.episode_return = torch.zeros(1, 1)
             self.episode_step = torch.zeros(1, 1, dtype=torch.int32)
             self.episode_win = torch.zeros(1, 1, dtype=torch.int32)
@@ -124,7 +137,7 @@ class Environment:
             return frame
                 
         else:
-            frame = _format_observation_vizdoom(frame)
+            frame = _format_frame(frame)
             reward = torch.tensor(reward).view(1, 1)
             done = torch.tensor(done).view(1, 1).bool()
             
@@ -142,7 +155,7 @@ class Environment:
         self.gym_env.close()
 
 
-class FrameStack(gym.Wrapper):
+class FrameStack:
     def __init__(self, env, k):
         """Stack k last frames.
         Returns lazy array, which is much more memory efficient.
@@ -150,7 +163,10 @@ class FrameStack(gym.Wrapper):
         --------
         baselines.common.atari_wrappers.LazyFrames
         """
-        gym.Wrapper.__init__(self, env)
+        from gym import spaces
+
+        self.env = env
+        self.action_space = env.action_space
         self.k = k
         self.frames = deque([], maxlen=k)
         shp = env.observation_space.shape
@@ -170,6 +186,9 @@ class FrameStack(gym.Wrapper):
         ob, reward, done, info = self.env.step(action)
         self.frames.append(ob)
         return self._get_ob(), reward, done, info
+
+    def close(self):
+        self.env.close()
 
     def _get_ob(self):
         assert len(self.frames) == self.k

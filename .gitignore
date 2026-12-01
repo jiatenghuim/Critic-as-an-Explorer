@@ -6,3 +6,6 @@ torchbeast/src/__pycache__/
 *.log
 *.out
 .idea/
+/results/
+/swanlog/
+/.swanlab/

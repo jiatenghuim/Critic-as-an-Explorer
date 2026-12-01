@@ -13,25 +13,25 @@ from torch import nn
 from torch.nn import functional as F
 
 
-from nle import nethack
 
 NUM_CHARS = 256
 PAD_CHAR = 0
 
 def init(module, weight_init, bias_init, gain=1):
     weight_init(module.weight.data, gain=gain)
-    bias_init(module.bias.data)
+    if module.bias is not None:
+        bias_init(module.bias.data)
     return module
 
 
 class MiniHackInverseDynamicsAttentionNet(nn.Module):
-    def __init__(self, num_actions, emb_size=128, p_dropout=0.0, weighted_emb_size=64):
+    def __init__(self, num_actions, emb_size=128, p_dropout=0.0, weighted_emb_size=64, projection_bias=True):
         super(MiniHackInverseDynamicsAttentionNet, self).__init__()
         self.num_actions = num_actions
 
         init_relu_ = lambda m: init(m, nn.init.orthogonal_, lambda x: nn.init.constant_(x, 0), nn.init.calculate_gain('relu'))
 
-        self.weighted_emb = init_relu_(nn.Linear(emb_size, weighted_emb_size))
+        self.weighted_emb = init_relu_(nn.Linear(emb_size, weighted_emb_size, bias=projection_bias))
 
         self.inverse_dynamics = nn.Sequential(
             init_relu_(nn.Linear(2 * weighted_emb_size, 256)),
@@ -167,6 +167,8 @@ class NetHackPolicyNet(nn.Module):
         self.crop_dim = crop_dim
 
         self.crop = Crop(self.H, self.W, self.crop_dim, self.crop_dim)
+
+        from nle import nethack
 
         self.embed = nn.Embedding(nethack.MAX_GLYPH, self.k_dim)
 
@@ -526,6 +528,8 @@ class NetHackStateEmbeddingNet(nn.Module):
         self.crop_dim = crop_dim
 
         self.crop = Crop(self.H, self.W, self.crop_dim, self.crop_dim)
+
+        from nle import nethack
 
         self.embed = nn.Embedding(nethack.MAX_GLYPH, self.k_dim)
 
